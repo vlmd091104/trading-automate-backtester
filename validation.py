@@ -1,40 +1,7 @@
 from itertools import product
 import numpy as np
 from engine import BacktestParams, run_backtest
-
-
-def compute_metrics(result: dict, initial_capital: float) -> dict:
-    trades = result["trades"]
-    n_trades = len(trades)
-    if n_trades == 0:
-        return {
-            "trades": 0,
-            "winrate_pct": 0.0,
-            "net_r": 0.0,
-            "expectancy_r": 0.0,
-            "profit_factor": 0.0,
-            "max_drawdown": result["max_drawdown"],
-            "net_pnl": result["final_equity"] - initial_capital,
-        }
-
-    r_vals = np.array([t["r_mult"] for t in trades], dtype=np.float64)
-    pnl_vals = np.array([t["net_pnl"] for t in trades], dtype=np.float64)
-    wins = pnl_vals[pnl_vals > 0]
-    losses = pnl_vals[pnl_vals < 0]
-
-    gross_profit = float(np.sum(wins)) if len(wins) else 0.0
-    gross_loss = float(abs(np.sum(losses))) if len(losses) else 0.0
-    pf = (gross_profit / gross_loss) if gross_loss > 0 else np.inf
-
-    return {
-        "trades": n_trades,
-        "winrate_pct": float(100.0 * np.mean(pnl_vals > 0)),
-        "net_r": float(np.sum(r_vals)),
-        "expectancy_r": float(np.mean(r_vals)),
-        "profit_factor": float(pf),
-        "max_drawdown": float(result["max_drawdown"]),
-        "net_pnl": float(result["final_equity"] - initial_capital),
-    }
+from metrics import compute_metrics
 
 
 def walk_forward_and_blind_2026(
@@ -44,7 +11,13 @@ def walk_forward_and_blind_2026(
     train_bars: int = 50_000,
     test_bars: int = 15_000,
     step_bars: int = 15_000,
+    runner=run_backtest,
+    param_cls=BacktestParams,
+    max_loss_r: float | None = 1.0,
 ) -> dict:
+    if max_loss_r is not None and max_loss_r <= 0:
+        raise ValueError("max_loss_r must be positive or None")
+
     years = arrays["years"]
     pre_2026_indices = np.flatnonzero(years < 2026)
     blind_2026_indices = np.flatnonzero(years >= 2026)
@@ -68,36 +41,61 @@ def walk_forward_and_blind_2026(
         best_params = base_params
 
         for vals in combos:
-            p = BacktestParams(**{**base_params.__dict__, **dict(zip(keys, vals))})
-            tr_res = run_backtest(arrays, p, start_idx=tr_start, end_idx=tr_end)
+            p = param_cls(**{**base_params.__dict__, **dict(zip(keys, vals))})
+            tr_res = runner(
+                arrays, p, start_idx=tr_start, end_idx=tr_end, max_loss_r=None
+            )
             m = compute_metrics(tr_res, base_params.initial_capital)
             score = m["net_r"] - 0.001 * m["max_drawdown"] if m["trades"] >= 5 else -1e9
             if score > best_score:
                 best_score = score
                 best_params = p
 
-        te_res = run_backtest(arrays, best_params, start_idx=te_start, end_idx=te_end)
+        te_res = runner(
+            arrays, best_params, start_idx=te_start, end_idx=te_end, max_loss_r=max_loss_r
+        )
         te_metrics = compute_metrics(te_res, base_params.initial_capital)
         fold_summaries.append({
             "train_range": (tr_start, tr_end),
             "test_range": (te_start, te_end),
             "best_params": {k: getattr(best_params, k) for k in keys},
             "oos_metrics": te_metrics,
+            "stopped_at_loss_limit": te_res["stopped_at_loss_limit"],
         })
         oos_trades.extend(te_res["trades"])
         cursor += step_bars
 
     blind_params = (
-        BacktestParams(**{**base_params.__dict__, **fold_summaries[-1]["best_params"]})
+        param_cls(**{**base_params.__dict__, **fold_summaries[-1]["best_params"]})
         if fold_summaries
         else base_params
     )
-    blind_res = run_backtest(arrays, blind_params, start_idx=blind_start, end_idx=blind_end)
+    blind_res = runner(
+        arrays, blind_params, start_idx=blind_start, end_idx=blind_end, max_loss_r=max_loss_r
+    )
     blind_metrics = compute_metrics(blind_res, base_params.initial_capital)
+
+    oos_equity = base_params.initial_capital
+    oos_peak_equity = oos_equity
+    oos_max_drawdown = 0.0
+    for trade in oos_trades:
+        oos_equity += trade["net_pnl"]
+        oos_peak_equity = max(oos_peak_equity, oos_equity)
+        oos_max_drawdown = max(oos_max_drawdown, oos_peak_equity - oos_equity)
+    oos_metrics = compute_metrics(
+        {
+            "trades": oos_trades,
+            "final_equity": oos_equity,
+            "max_drawdown": oos_max_drawdown,
+        },
+        base_params.initial_capital,
+    )
 
     return {
         "folds": fold_summaries,
         "oos_trades": oos_trades,
+        "oos_metrics": oos_metrics,
         "blind_2026_metrics": blind_metrics,
         "blind_2026_trades": blind_res["trades"],
+        "blind_2026_stopped_at_loss_limit": blind_res["stopped_at_loss_limit"],
     }

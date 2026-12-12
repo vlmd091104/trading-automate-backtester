@@ -9,7 +9,7 @@ class BacktestParams:
     sl_buffer_pct: float = 0.001   # 0.1% offset on ext
     max_risk_pct_px: float = 0.0   # 0 = disabled; optional cap on |entry - sl| / entry
     risk_pct: float = 0.02         # 2% of account equity per trade
-    fee_rate: float = 0.10         # 0.1 of contract/notional value (e.g. $0.40 on $4.00)
+    fee_rate: float = 0.001        # 0.1% of notional value per side
     contract_mult: float = 1.0
     initial_capital: float = 10_000.0
     fib_lo: float = 0.50
@@ -22,7 +22,11 @@ def run_backtest(
     params: BacktestParams,
     start_idx: int = 0,
     end_idx: int | None = None,
+    max_loss_r: float | None = None,
 ) -> dict:
+    if max_loss_r is not None and max_loss_r <= 0:
+        raise ValueError("max_loss_r must be positive or None")
+
     high = arrays["high"]
     low = arrays["low"]
     close = arrays["close"]
@@ -40,6 +44,8 @@ def run_backtest(
     equity = params.initial_capital
     peak_equity = equity
     max_dd = 0.0
+    cumulative_r = 0.0
+    halted = False
     equity_curve = []
     trades = []
 
@@ -76,12 +82,16 @@ def run_backtest(
     sw_l_bar: list[int] = []
 
     def close_position(exit_px: float, exit_ts: int, reason: str) -> None:
-        nonlocal equity, peak_equity, max_dd, pos_dir, pos_qty, pos_entry, pos_sl, pos_tp, pos_risk_cash
+        nonlocal equity, peak_equity, max_dd, cumulative_r, halted
+        nonlocal pos_dir, pos_qty, pos_entry, pos_sl, pos_tp, pos_risk_cash
         gross_pnl = pos_dir * (exit_px - pos_entry) * pos_qty * params.contract_mult
         fee = (abs(pos_entry) + abs(exit_px)) * pos_qty * params.contract_mult * params.fee_rate
         net_pnl = gross_pnl - fee
         equity += net_pnl
         r_mult = net_pnl / pos_risk_cash if pos_risk_cash > 0 else 0.0
+        cumulative_r += r_mult
+        if max_loss_r is not None and cumulative_r <= -max_loss_r + 1e-12:
+            halted = True
 
         trades.append({
             "entry_ts": pos_entry_ts,
@@ -112,16 +122,19 @@ def run_backtest(
     prev_session = session_id[start_idx] if start_idx < n else 0
 
     for i in range(start_idx, n):
+        if halted:
+            break
         sid = session_id[i]
         h = high[i]
         l = low[i]
         c = close[i]
         t = ts_ns[i]
+        opened_this_bar = False
 
         # Session rollover at 00:00 UTC
         if sid != prev_session:
             if params.close_eod and pos_dir != 0:
-                close_position(c, t, "EOD_00UTC")
+                close_position(float(close[i - 1]), t, "EOD_00UTC")
             stage = 0
             setup_dir = 0
             ext_px = np.nan
@@ -129,6 +142,9 @@ def run_backtest(
             mss_lvl = np.nan
             order_active = False
             prev_session = sid
+            if halted:
+                equity_curve.append((t, equity))
+                break
 
         # 1) Manage active position first (SL evaluated before TP on same bar)
         if pos_dir != 0:
@@ -146,6 +162,9 @@ def run_backtest(
                     close_position(pos_sl, t, "SL")
                 elif hit_tp:
                     close_position(pos_tp, t, "TP")
+
+        if halted:
+            break
 
         # Record confirmed swings
         if not np.isnan(piv_h[i]):
@@ -235,9 +254,20 @@ def run_backtest(
                     pos_risk_cash = order_risk_cash
                     pos_entry_ts = t
                     risk_per_unit = abs(pos_entry - pos_sl) * params.contract_mult
-                    pos_qty = (pos_risk_cash / risk_per_unit) if risk_per_unit > 0 else 0.0
+                    fee_per_unit = (
+                        (abs(pos_entry) + abs(pos_sl))
+                        * params.contract_mult
+                        * params.fee_rate
+                    )
+                    total_risk_per_unit = risk_per_unit + fee_per_unit
+                    pos_qty = (
+                        pos_risk_cash / total_risk_per_unit
+                        if total_risk_per_unit > 0
+                        else 0.0
+                    )
                     order_active = False
                     stage = 3
+                    opened_this_bar = True
 
             if stage == 2:
                 if setup_dir == -1:
@@ -290,11 +320,29 @@ def run_backtest(
                 elif np.isnan(best_entry):
                     order_active = False
 
+        if opened_this_bar and pos_dir != 0:
+            if pos_dir == 1:
+                if l <= pos_sl:
+                    close_position(pos_sl, t, "SL")
+                elif h >= pos_tp:
+                    close_position(pos_tp, t, "TP")
+            else:
+                if h >= pos_sl:
+                    close_position(pos_sl, t, "SL")
+                elif l <= pos_tp:
+                    close_position(pos_tp, t, "TP")
+
         equity_curve.append((t, equity))
+
+    if pos_dir != 0 and n > start_idx:
+        close_position(float(close[n - 1]), int(ts_ns[n - 1]), "END_OF_WINDOW")
+        equity_curve.append((int(ts_ns[n - 1]), equity))
 
     return {
         "trades": trades,
         "equity_curve": equity_curve,
         "final_equity": equity,
         "max_drawdown": max_dd,
+        "stopped_at_loss_limit": halted,
+        "cumulative_r": cumulative_r,
     }

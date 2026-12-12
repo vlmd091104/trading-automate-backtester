@@ -9,7 +9,7 @@ def load_5m_data(data_root: str | Path, symbol: str, timeframe: str = "5m") -> p
         pl.scan_parquet(pattern)
         .with_columns(
             pl.col("ts")
-            .cast(pl.Datetime("us", "UTC"), strict=False)
+            .cast(pl.Datetime("ms", "UTC"), strict=False)
             .alias("ts_utc")
         )
         .filter(pl.col("ts_utc").is_not_null())
